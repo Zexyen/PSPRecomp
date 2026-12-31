@@ -14,6 +14,16 @@ namespace {
 
 std::vector<ExecutableRange> executable_ranges_for(const Elf32Image &elf, std::uint32_t load_base) {
     std::vector<ExecutableRange> ranges;
+    // PRX linkers put .rodata and .data in the executable segment, so when the section headers survived use them.
+    // One range from the first to the last code section keeps the unit numbering continuous.
+    ExecutableRange code{std::numeric_limits<std::uint32_t>::max(), 0u};
+    for (const auto &section : elf.sections()) {
+        if (section.type != 1u || (section.flags & 4u) == 0u || section.size == 0u) continue;
+        const std::uint32_t start = elf.section_runtime_address(section, load_base);
+        code.start = std::min(code.start, start);
+        code.end = std::max(code.end, start + section.size);
+    }
+    if (code.end != 0u) return {code};
     for (std::size_t i = 0; i < elf.segments().size(); ++i) {
         const auto &segment = elf.segments()[i];
         if (segment.type != 1u || (segment.flags & 1u) == 0u || segment.file_size == 0u) continue;
