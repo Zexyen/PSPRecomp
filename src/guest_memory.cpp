@@ -70,7 +70,7 @@ void log_write_watch(std::uint32_t address, std::size_t length, const char *oper
 }
 
 GuestMemory::GuestMemory(std::uint32_t size_bytes)
-    : vram_(kVramSize, 0u), bytes_(size_bytes, 0u), write_watch_enabled_(std::getenv("PSPRECOMP_WATCH_WRITE") != nullptr) {
+    : vram_(kVramSize, 0u), scratchpad_(kScratchpadSize, 0u), bytes_(size_bytes, 0u), write_watch_enabled_(std::getenv("PSPRECOMP_WATCH_WRITE") != nullptr) {
     if (size_bytes != 32u * 1024u * 1024u && size_bytes != 64u * 1024u * 1024u) {
         throw Error("PSP RAM size must be 32 MiB or 64 MiB");
     }
@@ -101,7 +101,7 @@ bool GuestMemory::contains(std::uint32_t address, std::size_t length) const noex
         return true;
     if (c >= kPhysicalBase && end <= static_cast<std::uint64_t>(kPhysicalBase) + bytes_.size())
         return true;
-    return false;
+    return in_scratchpad(c, length);
 }
 
 GuestMemory::ResolvedAddress GuestMemory::resolve(std::uint32_t address, std::size_t length) const {
@@ -111,14 +111,16 @@ GuestMemory::ResolvedAddress GuestMemory::resolve(std::uint32_t address, std::si
     const std::uint32_t c = canonical(address);
     if (is_vram_window(c))
         return {Region::Vram, vram_offset(c)};
+    if (in_scratchpad(c, length))
+        return {Region::Scratchpad, static_cast<std::size_t>(c - kScratchpadBase)};
     return {Region::Ram, static_cast<std::size_t>(c - kPhysicalBase)};
 }
 
 const std::vector<std::uint8_t> &GuestMemory::region_bytes(Region region) const noexcept {
-    return region == Region::Vram ? vram_ : bytes_;
+    return region == Region::Vram ? vram_ : region == Region::Scratchpad ? scratchpad_ : bytes_;
 }
 std::vector<std::uint8_t> &GuestMemory::region_bytes(Region region) noexcept {
-    return region == Region::Vram ? vram_ : bytes_;
+    return region == Region::Vram ? vram_ : region == Region::Scratchpad ? scratchpad_ : bytes_;
 }
 
 // The `_slow` bodies below are the original aot_* implementations, reached only
@@ -126,6 +128,7 @@ std::vector<std::uint8_t> &GuestMemory::region_bytes(Region region) noexcept {
 // an out-of-range address, a region-crossing width, or an armed write watch.
 std::uint8_t GuestMemory::aot_load8_slow(std::uint32_t address) const {
     const std::uint32_t c = canonical(address);
+    if (in_scratchpad(c, 1u)) { std::uint8_t value{}; std::memcpy(&value, scratchpad_.data() + (c - kScratchpadBase), 1u); return value; }
     if (is_vram_window(c)) return vram_[vram_offset(c)];
     if (c >= kPhysicalBase && c - kPhysicalBase < bytes_.size())
         return bytes_[static_cast<std::size_t>(c - kPhysicalBase)];
@@ -134,6 +137,7 @@ std::uint8_t GuestMemory::aot_load8_slow(std::uint32_t address) const {
 
 std::uint16_t GuestMemory::aot_load16_slow(std::uint32_t address) const {
     const std::uint32_t c = canonical(address);
+    if (in_scratchpad(c, 2u)) { std::uint16_t value{}; std::memcpy(&value, scratchpad_.data() + (c - kScratchpadBase), 2u); return value; }
     if (is_vram_window(c)) {
         const std::size_t offset = vram_offset(c);
         if (offset + 2u <= vram_.size())
@@ -150,6 +154,7 @@ std::uint16_t GuestMemory::aot_load16_slow(std::uint32_t address) const {
 
 std::uint32_t GuestMemory::aot_load32_slow(std::uint32_t address) const {
     const std::uint32_t c = canonical(address);
+    if (in_scratchpad(c, 4u)) { std::uint32_t value{}; std::memcpy(&value, scratchpad_.data() + (c - kScratchpadBase), 4u); return value; }
     const std::vector<std::uint8_t> *data = nullptr;
     std::size_t offset = 0u;
     if (is_vram_window(c)) {
@@ -182,6 +187,7 @@ std::uint32_t GuestMemory::aot_load_word_right(std::uint32_t address, std::uint3
 void GuestMemory::aot_store8_slow(std::uint32_t address, std::uint8_t value) {
     if (write_watch_enabled_) { store8(address, value); return; }
     const std::uint32_t c = canonical(address);
+    if (in_scratchpad(c, 1u)) { std::memcpy(scratchpad_.data() + (c - kScratchpadBase), &value, 1u); return; }
     if (is_vram_window(c)) { vram_[vram_offset(c)] = value; return; }
     if (c >= kPhysicalBase && c - kPhysicalBase < bytes_.size()) {
         bytes_[static_cast<std::size_t>(c - kPhysicalBase)] = value;
@@ -192,6 +198,7 @@ void GuestMemory::aot_store8_slow(std::uint32_t address, std::uint8_t value) {
 void GuestMemory::aot_store16_slow(std::uint32_t address, std::uint16_t value) {
     if (write_watch_enabled_) { store16(address, value); return; }
     const std::uint32_t c = canonical(address);
+    if (in_scratchpad(c, 2u)) { std::memcpy(scratchpad_.data() + (c - kScratchpadBase), &value, 2u); return; }
     std::vector<std::uint8_t> *data = nullptr;
     std::size_t offset = 0u;
     if (is_vram_window(c)) { data = &vram_; offset = vram_offset(c); }
@@ -206,6 +213,7 @@ void GuestMemory::aot_store16_slow(std::uint32_t address, std::uint16_t value) {
 void GuestMemory::aot_store32_slow(std::uint32_t address, std::uint32_t value) {
     if (write_watch_enabled_) { store32(address, value); return; }
     const std::uint32_t c = canonical(address);
+    if (in_scratchpad(c, 4u)) { std::memcpy(scratchpad_.data() + (c - kScratchpadBase), &value, 4u); return; }
     std::vector<std::uint8_t> *data = nullptr;
     std::size_t offset = 0u;
     if (is_vram_window(c)) { data = &vram_; offset = vram_offset(c); }
@@ -299,6 +307,7 @@ const std::uint8_t *GuestMemory::raw_pointer(std::uint32_t address, std::size_t 
         if (offset + length <= vram_.size()) return vram_.data() + offset;
         return nullptr;
     }
+    if (in_scratchpad(c, length)) return scratchpad_.data() + (c - kScratchpadBase);
     if (c < kPhysicalBase) return nullptr;
     const std::size_t offset = static_cast<std::size_t>(c - kPhysicalBase);
     if (offset + length <= bytes_.size()) return bytes_.data() + offset;

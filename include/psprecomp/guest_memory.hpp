@@ -27,6 +27,9 @@ public:
     static constexpr std::uint32_t kVramMirrorCount = 4u;
     static constexpr std::uint32_t kVramAddressSpan = kVramSize * kVramMirrorCount;
     static constexpr std::uint32_t kPhysicalBase = 0x08000000u;
+    // The CPU's 16 KiB of fast on-chip RAM.
+    static constexpr std::uint32_t kScratchpadBase = 0x00010000u;
+    static constexpr std::uint32_t kScratchpadSize = 0x4000u;
 
     explicit GuestMemory(std::uint32_t size_bytes = 32u * 1024u * 1024u);
 
@@ -246,13 +249,16 @@ public:
     [[nodiscard]] const std::vector<std::uint8_t> &vram_bytes() const noexcept;
 
 private:
-    enum class Region { Vram, Ram };
+    enum class Region { Vram, Ram, Scratchpad };
     struct ResolvedAddress {
         Region region;
         std::size_t offset;
     };
 
     [[nodiscard]] ResolvedAddress resolve(std::uint32_t address, std::size_t length) const;
+    [[nodiscard]] static constexpr bool in_scratchpad(std::uint32_t canonical_address, std::size_t length) noexcept {
+        return canonical_address >= kScratchpadBase && canonical_address - kScratchpadBase + length <= kScratchpadSize;
+    }
     [[nodiscard]] bool is_vram_window(std::uint32_t canonical_address) const noexcept;
     [[nodiscard]] std::size_t vram_offset(std::uint32_t canonical_address) const noexcept;
     [[nodiscard]] const std::vector<std::uint8_t> &region_bytes(Region region) const noexcept;
@@ -302,6 +308,7 @@ private:
     void aot_store32_slow(std::uint32_t address, std::uint32_t value);
 
     std::vector<std::uint8_t> vram_;
+    std::vector<std::uint8_t> scratchpad_;
     std::vector<std::uint8_t> bytes_;
     // Cached view of bytes_ for the inline fast paths.  Neither region is ever
     // resized after construction, so these stay valid for the object's life.
