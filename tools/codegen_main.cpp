@@ -17,7 +17,10 @@
 #include <iomanip>
 #include <map>
 #include <regex>
+#include <future>
+#include <semaphore>
 #include <string_view>
+#include <thread>
 #include <set>
 #include <sstream>
 #include <vector>
@@ -1513,6 +1516,9 @@ int generate_auto(const std::filesystem::path &elf_path,
     std::set<std::filesystem::path> expected_cpp;
     std::size_t rewritten_units = 0u;
     std::size_t registered_entries = 0u;
+    // The lowering passes are regex heavy and every unit is independent, so spread them over the cores.
+    std::vector<std::future<std::pair<bool, std::size_t>>> pending;
+    std::counting_semaphore<> slots(static_cast<std::ptrdiff_t>(std::max(1u, std::thread::hardware_concurrency())));
     for (const auto &unit : units) {
         std::ostringstream suffix;
         suffix << std::setfill('0') << std::setw(4) << unit.bucket;
@@ -1520,6 +1526,9 @@ int generate_auto(const std::filesystem::path &elf_path,
         const auto path = output_dir / ("generated_unit_" + suffix_text + ".cpp");
         expected_cpp.insert(path.filename());
 
+        slots.acquire();
+        pending.push_back(std::async(std::launch::async, [&, path, suffix_text] {
+        const struct Release { std::counting_semaphore<> &s; ~Release() { s.release(); } } release{slots};
         const GeneratedFunctionInput generated_unit{
             "recomp_unit_" + suffix_text,
             executable_base + unit.bucket * unit_span_bytes,
@@ -1554,10 +1563,15 @@ int generate_auto(const std::filesystem::path &elf_path,
         for (const auto label : unit.entries) {
             out << "    runtime.register_function(" << psprecomp::hex32(label) << "u, &"
                 << generated_unit.name << ", \"" << generated_unit.name << "\");\n";
-            ++registered_entries;
         }
         out << "}\n} // namespace psprecomp\n";
-        rewritten_units += write_text_if_changed(path, out.str()) ? 1u : 0u;
+        return std::pair{write_text_if_changed(path, out.str()), unit.entries.size()};
+        }));
+    }
+    for (auto &result : pending) {
+        const auto [rewritten, entries] = result.get();
+        rewritten_units += rewritten ? 1u : 0u;
+        registered_entries += entries;
     }
 
     const auto registry_path = output_dir / "generated_registry.cpp";
